@@ -5,6 +5,7 @@ import logging
 import os
 import sys
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
 
 from dotenv import load_dotenv
 
@@ -172,7 +173,8 @@ async def run(cfg):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.StreamHandler(),
-                                  logging.FileHandler("bot.log", encoding="utf-8")])
+                                  RotatingFileHandler("bot.log", maxBytes=5_000_000,
+                                                      backupCount=3, encoding="utf-8")])
     logging.getLogger("telethon").setLevel(logging.WARNING)
     p = argparse.ArgumentParser(prog="signalbot")
     sub = p.add_subparsers(dest="cmd", required=True)

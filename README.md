@@ -55,6 +55,39 @@ The AI only proposes a trade. The bot refuses it unless the coin and every numbe
 
 New text messages from these channels are sent to Anthropic's API. Signals posted as pictures are not read, and edits are ignored.
 
+## Run it in the cloud
+
+Use a small Ubuntu server in a country Bybit supports. Bybit blocks the US and mainland China, and also lists Singapore, Hong Kong and Canada as restricted. Mumbai is a reasonable first choice from Sri Lanka.
+
+On your own computer, first stop the bot and run `python -m signalbot flatten`, because the server starts with an empty trade list. Never run the bot in two places at once.
+
+On the server:
+
+```
+sudo apt-get update && sudo apt-get install -y gh git
+gh auth login
+gh repo clone salitha10/telegram-bybit-bot
+cd telegram-bybit-bot
+bash deploy/install.sh
+nano .env
+venv/bin/python -m signalbot channels
+venv/bin/python -m signalbot check
+sudo systemctl enable --now signalbot
+```
+
+`channels` signs in to Telegram on the server. Sign in fresh there; do not copy `telegram.session` from another machine, because Telegram can cancel a session used in two places.
+
+| Task | Command |
+|---|---|
+| See if it is running | `systemctl status signalbot` |
+| Watch it live | `journalctl -u signalbot -f` |
+| See trades | `venv/bin/python -m signalbot status` |
+| Stop | `sudo systemctl stop signalbot` |
+| Restart after editing `.env` | `sudo systemctl restart signalbot` |
+| Update | `git pull && bash deploy/install.sh && sudo systemctl restart signalbot` |
+
+Stop the service before running `channels`, `history`, `ai-history` or `flatten`. It restarts by itself after a crash or reboot.
+
 ## Keep private
 
 `.env` holds your keys. `telegram.session` gives full access to your Telegram account. Never share or upload either one.
