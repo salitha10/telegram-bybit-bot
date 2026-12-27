@@ -6,7 +6,7 @@ from signalbot.broker import BybitDemo, Order, Position, Rejected
 from signalbot.config import Config
 from signalbot.engine import Engine, Store
 from signalbot.parser import SignalError, parse
-from signalbot.risk import Instrument, Skip, make_plan, split_qty, target_prices
+from signalbot.risk import Instrument, Skip, check_price, make_plan, split_qty, target_prices
 
 REAL = """🏁 #FUTURES_SIGNAL
 ━━━━━━━━━━━━━━━
@@ -62,9 +62,8 @@ def test_refuses_bad_signals(old, new):
 
 
 def test_sizing_and_targets():
-    p = make_plan(parse(REAL), INST, D("0.0043"), Config())
-    assert p.entries == ((D("0.0043"), 12500), (D("0.0041"), 12500))
-    assert p.risk_usdt == 10            # 1% of 1000
+    p = make_plan(parse(REAL), INST, D("0.0042"), Config())
+    assert p.qty == 25000 and p.risk_usdt == 10            # 1% of 1000
     assert target_prices((D(25), D(100)), True, "LONG", D(20), D("0.0042"), INST.tick, "roi") \
         == [D("0.004253"), D("0.004410")]
 
@@ -78,7 +77,7 @@ def test_margin_cap():
 @pytest.mark.parametrize("price", ["0.0037", "0.0060"])
 def test_skips_bad_price(price):
     with pytest.raises(Skip):
-        make_plan(parse(REAL), INST, D(price), Config())
+        check_price(parse(REAL), D(price), Config())
 
 
 def test_split_rolls_small_pieces():
@@ -102,9 +101,16 @@ class Fake:
         return Position(self.size, self.avg, self.stop) if self.size and side in (None, self.side) \
             else Position(D(0), D(0), D(0))
 
-    def limit(self, s, side, qty, price, link, stop=None):
+    def enter(self, s, side, qty, link, stop):
+        assert link not in self.o and not self.size
+        self.o[link] = dict(side=side, qty=qty, price=self.p, stop=stop, st="Filled", f=qty)
+        self.size, self.avg, self.side = qty, self.p, side
+        if self.attach:
+            self.stop = stop
+
+    def take_profit(self, s, side, qty, price, link):
         assert link not in self.o
-        self.o[link] = dict(side=side, qty=qty, price=price, stop=stop, st="New", f=D(0))
+        self.o[link] = dict(side=side, qty=qty, price=price, stop=None, st="New", f=D(0))
         self.move(self.p)
 
     def cancel(self, s, link):
@@ -135,21 +141,13 @@ class Fake:
         for o in self.o.values():
             if o["st"] != "New" or not (self.p <= o["price"] if o["side"] == "Buy" else self.p >= o["price"]):
                 continue
-            if o["stop"] is not None:
-                self.avg = (self.avg * self.size + o["price"] * o["qty"]) / (self.size + o["qty"])
-                self.size += o["qty"]
-                self.side = o["side"]
-                if self.attach:
-                    self.stop = o["stop"]
-                o.update(st="Filled", f=o["qty"])
-            else:
-                q = self._reduce(o["qty"], o["price"])
-                o.update(st="Filled" if q else "Cancelled", f=q)
+            q = self._reduce(o["qty"], o["price"])
+            o.update(st="Filled" if q else "Cancelled", f=q)
         if self.size and self.stop and (self.p <= self.stop if self.side == "Buy" else self.p >= self.stop):
             self._reduce(self.size, self.stop)
 
 
-def setup(tmp_path, price="0.0043", text=REAL, **kw):
+def setup(tmp_path, price="0.0042", text=REAL, **kw):
     f, msgs, clock = Fake(price, **kw), [], [1_000_000.0]
     e = Engine(f, Store(tmp_path / "t.db"), Config(), msgs.append, lambda: clock[0])
     e.open(7, parse(text))
@@ -167,38 +165,59 @@ def trade(e): return e.store.all()[0]
 def live(f): return [o for o in f.o.values() if o["st"] == "New"]
 
 
+def entries(f): return [k for k in f.o if "-e" in k]
+
+
 def test_full_win_long(tmp_path):
     f, e, _, _ = setup(tmp_path)
+    assert entries(f) == ["sb7-e1"] and f.size == 25000 and f.stop == D("0.0038")
     polls(e)
-    assert f.size == 12500 and f.stop == D("0.0038")
-    f.move("0.0041"); polls(e)
-    assert f.size == 25000 and f.avg == D("0.0042")
-    tps = [o for o in live(f) if o["stop"] is None]
-    assert [o["price"] for o in tps] == [D("0.004253"), D("0.004305"), D("0.004358"), D("0.004410")]
-    assert sum(o["qty"] for o in tps) == f.size
+    assert [o["price"] for o in live(f)] == [D("0.004253"), D("0.004305"), D("0.004358"), D("0.004410")]
+    assert sum(o["qty"] for o in live(f)) == f.size
     f.move("0.00426"); polls(e); assert trade(e)["hit"] == 1 and f.stop == D("0.0038")
     f.move("0.00431"); polls(e); assert f.stop == D("0.0042")
     f.move("0.00436"); polls(e); assert f.stop == D("0.004253")
     f.move("0.0045"); polls(e)
     assert trade(e)["status"] == "closed" and f.pnl > 0 and not live(f)
+    assert len(entries(f)) == 1
 
 
-def test_tp1_cancels_second_entry(tmp_path):
-    f, e, _, _ = setup(tmp_path)
-    polls(e); f.move("0.00436"); polls(e)
-    f.move("0.0041"); polls(e)
-    assert f.o["sb7-e2"]["st"] == "Cancelled" and f.size == 12500 - 3125
+@pytest.mark.parametrize("start", ["0.0045", "0.0040"])
+def test_waits_until_price_is_in_zone(tmp_path, start):
+    f, e, msgs, _ = setup(tmp_path, start)
+    polls(e)
+    assert not f.o and "Waiting" in msgs[0]
+    f.move("0.0042"); polls(e)
+    assert entries(f) == ["sb7-e1"] and f.size == 25000
+
+
+@pytest.mark.parametrize("edge", ["0.0041", "0.0043"])
+def test_zone_edges_count_as_inside(tmp_path, edge):
+    f, _, _, _ = setup(tmp_path, edge)
+    assert f.size > 0
+
+
+def test_waiting_signal_dropped_past_stop(tmp_path):
+    f, e, _, _ = setup(tmp_path, "0.0045")
+    f.move("0.0037"); polls(e); f.move("0.0042"); polls(e)
+    assert trade(e)["status"] == "no entry" and not f.o
+
+
+def test_new_signal_replaces_waiting_one(tmp_path):
+    f, e, _, _ = setup(tmp_path, "0.0045")
+    e.open(8, parse(REAL)); f.move("0.0042"); polls(e)
+    assert entries(f) == ["sb8-e1"] and trade(e)["status"] == "replaced"
 
 
 def test_full_loss_equals_planned_risk(tmp_path):
     f, e, _, _ = setup(tmp_path)
-    polls(e); f.move("0.0041"); polls(e); f.move("0.0037"); polls(e)
+    polls(e); f.move("0.0037"); polls(e)
     assert trade(e)["status"] == "closed" and f.pnl == -10 and not live(f)
 
 
 def test_short(tmp_path):
-    f, e, _, _ = setup(tmp_path, "0.0041", SHORT)
-    polls(e); f.move("0.0043"); polls(e)
+    f, e, _, _ = setup(tmp_path, "0.0042", SHORT)
+    polls(e)
     assert f.side == "Sell" and f.size > 0
     f.move("0.0039"); polls(e)
     assert trade(e)["status"] == "closed" and f.pnl > 0
@@ -229,10 +248,10 @@ def test_no_duplicates_and_restart(tmp_path):
     f, e, _, _ = setup(tmp_path)
     e2 = Engine(f, Store(tmp_path / "t.db"), Config())
     e2.open(7, parse(REAL))
-    assert len(f.o) == 2
+    assert len(f.o) == 1
     with pytest.raises(Skip):
         e2.open(8, parse(REAL))
-    polls(e2); assert len(live(f)) == 5     # 4 TPs and the second entry
+    polls(e2); assert len(live(f)) == 4 and len(entries(f)) == 1
 
 
 def test_daily_loss_limit(tmp_path):
@@ -243,14 +262,32 @@ def test_daily_loss_limit(tmp_path):
 
 
 def test_entry_timeout_is_recovered(tmp_path):
-    f = Fake("0.0043"); real = f.limit
+    f = Fake("0.0042"); real = f.enter
     def flaky(*a, **k):
         real(*a, **k); raise TimeoutError
-    f.limit = flaky
+    f.enter = flaky
     e = Engine(f, Store(tmp_path / "t.db"), Config())
-    e.open(7, parse(REAL)); f.limit = real; polls(e)
-    assert f.size == 12500 and trade(e)["status"] == "open"
+    e.open(7, parse(REAL)); f.enter = real; polls(e)
+    assert f.size == 25000 and trade(e)["status"] == "open"
 
 
 def test_demo_only():
     assert BybitDemo("k", "s").http.endpoint == "https://api-demo.bybit.com"
+
+
+def test_trade_from_older_version_still_managed(tmp_path):
+    f, e, _, _ = setup(tmp_path)
+    t = trade(e)
+    for k in ("waiting", "zone", "entered"):
+        t.pop(k)
+    t["entries"].append(e._order("sb7-e2"))     # an unfilled second limit entry
+    f.o["sb7-e2"] = dict(side="Buy", qty=D(1), price=D("0.0001"), stop=None, st="New", f=D(0))
+    e.store.save(t); polls(e)
+    assert len(live(f)) == 5
+    f.move("0.00426"); polls(e)
+    assert trade(e)["hit"] == 1 and f.o["sb7-e2"]["st"] == "Cancelled"
+
+
+def test_real_signal_from_user():
+    s = parse(REAL.replace("-0.0043- 0.0041", "-0.0049- 0.0048").replace("0.0038", "0.0045"))
+    assert (s.entry_low, s.entry_high) == (D("0.0048"), D("0.0049"))

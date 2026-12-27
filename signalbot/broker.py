@@ -75,7 +75,8 @@ class BybitDemo:
             raise Skip(f"{symbol} is not tradable on Bybit")
         r, lot, lev = rows[0], rows[0]["lotSizeFilter"], rows[0]["leverageFilter"]
         return Instrument(D(r["priceFilter"]["tickSize"]), D(lot["qtyStep"]),
-                          D(lot["minOrderQty"]), D(lot["maxOrderQty"]),
+                          D(lot["minOrderQty"]),
+                          min(D(lot["maxOrderQty"]), D(lot.get("maxMktOrderQty") or lot["maxOrderQty"])),
                           D(lot.get("minNotionalValue") or "5"),
                           D(lev["maxLeverage"]), D(lev["leverageStep"]))
 
@@ -88,13 +89,16 @@ class BybitDemo:
         self._call("set_leverage", ignore=(110043,), category="linear", symbol=symbol,
                    buyLeverage=s(lev), sellLeverage=s(lev))
 
-    def limit(self, symbol, side, qty, price, link, stop=None):
-        """An entry if stop is given, otherwise a reduce-only take profit."""
-        extra = ({"stopLoss": s(stop), "tpslMode": "Full", "slOrderType": "Market"}
-                 if stop is not None else {"reduceOnly": True})
+    def enter(self, symbol, side, qty, link, stop):
+        """Market entry that carries its stop loss."""
+        self._call("place_order", category="linear", symbol=symbol, side=side,
+                   orderType="Market", qty=s(qty), positionIdx=0, orderLinkId=link,
+                   stopLoss=s(stop), tpslMode="Full", slOrderType="Market")
+
+    def take_profit(self, symbol, side, qty, price, link):
         self._call("place_order", category="linear", symbol=symbol, side=side,
                    orderType="Limit", qty=s(qty), price=s(price), timeInForce="GTC",
-                   positionIdx=0, orderLinkId=link, **extra)
+                   reduceOnly=True, positionIdx=0, orderLinkId=link)
 
     def close(self, symbol, side, qty):
         self._call("place_order", category="linear", symbol=symbol, side=side,

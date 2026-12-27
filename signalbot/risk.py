@@ -20,7 +20,7 @@ class Instrument:
 
 @dataclass(frozen=True)
 class Plan:
-    entries: tuple          # ((price, qty), ...)
+    qty: D
     stop: D
     leverage: D
     risk_usdt: D
@@ -35,43 +35,37 @@ def to_step(qty, step):
     return (qty / step).quantize(D(1), ROUND_DOWN) * step
 
 
-def make_plan(sig, inst, price, cfg):
-    mid = (sig.entry_low + sig.entry_high) / 2
+def in_zone(sig, price):
+    return sig.entry_low <= price <= sig.entry_high
+
+
+def check_price(sig, price, cfg):
+    """Raise Skip if this signal should not be traded at all."""
     long = sig.side == "LONG"
-    sl_dist = abs(mid - sig.stop)
-    sl_pct = sl_dist / mid * 100
+    mid = (sig.entry_low + sig.entry_high) / 2
+    sl_pct = abs(mid - sig.stop) / mid * 100
     if sl_pct > cfg.max_sl_distance_pct:
         raise Skip(f"stop loss is {sl_pct:.1f}% away (limit {cfg.max_sl_distance_pct}%)")
-    if abs(price - mid) / mid * 100 > cfg.max_price_gap_pct:
-        raise Skip(f"market price {price} is too far from the entry; possible typo")
     if (long and price <= sig.stop) or (not long and price >= sig.stop):
         raise Skip(f"price {price} is already past the stop loss {sig.stop}")
+    if abs(price - mid) / mid * 100 > cfg.max_price_gap_pct:
+        raise Skip(f"market price {price} is too far from the entry; possible typo")
 
+
+def make_plan(sig, inst, price, cfg):
+    """Size one market order at the given price."""
     lev = min(sig.leverage, cfg.max_leverage, inst.max_leverage)
     lev = max(to_step(lev, inst.leverage_step), D(1))
-    by_risk = cfg.account_size * cfg.risk_pct / 100 / sl_dist
-    by_margin = cfg.account_size * cfg.max_margin_pct / 100 * lev / mid
-    qty = min(by_risk, by_margin)
-
-    # Half at each end of the zone, the end nearest the market first.
-    near, far = (sig.entry_high, sig.entry_low) if long else (sig.entry_low, sig.entry_high)
-    half = to_step(qty / 2, inst.step)
-    def ok(p, q):
-        return inst.min_qty <= q <= inst.max_qty and p * q >= inst.min_notional
-    if near != far and ok(near, half) and ok(far, half):
-        entries = ((to_tick(near, inst.tick), half), (to_tick(far, inst.tick), half))
-    else:
-        # One order at the zone midpoint. Slightly too small beats over-risking.
-        q = min(to_step(qty, inst.step), inst.max_qty)
-        if not ok(mid, q):
-            raise Skip("position would be below Bybit's minimum order size")
-        entries = ((to_tick(mid, inst.tick), q),)
     stop = to_tick(sig.stop, inst.tick)
-    if any(p == stop for p, _ in entries):
+    dist = abs(price - stop)
+    if dist == 0:
         raise Skip("entry and stop loss round to the same price")
-    return Plan(entries, stop, lev,
-                sum(abs(p - stop) * q for p, q in entries),
-                sum(p * q for p, q in entries) / lev)
+    by_risk = cfg.account_size * cfg.risk_pct / 100 / dist
+    by_margin = cfg.account_size * cfg.max_margin_pct / 100 * lev / price
+    qty = min(to_step(min(by_risk, by_margin), inst.step), inst.max_qty)
+    if qty < inst.min_qty or qty * price < inst.min_notional:
+        raise Skip("position would be below Bybit's minimum order size")
+    return Plan(qty, stop, lev, dist * qty, price * qty / lev)
 
 
 def target_prices(targets, are_percent, side, leverage, avg, tick, percent_means):

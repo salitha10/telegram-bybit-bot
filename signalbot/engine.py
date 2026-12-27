@@ -7,7 +7,8 @@ from datetime import datetime
 from decimal import Decimal as D
 
 from .broker import Rejected
-from .risk import Skip, make_plan, split_qty, target_prices, weights
+from .parser import Signal
+from .risk import Skip, check_price, in_zone, make_plan, split_qty, target_prices, weights
 
 log = logging.getLogger("signalbot")
 MISSING_LIMIT = 12      # polls before an order Bybit can't find counts as gone
@@ -41,50 +42,85 @@ class Engine:
         if self.store.seen(msg_id):
             return
         active = self.store.all(active=True)
+        # A newer signal replaces one for the same coin that has not entered yet.
+        old = next((t for t in active if t["symbol"] == sig.symbol and t.get("waiting")), None)
+        if old:
+            active.remove(old)
         if len(active) >= self.cfg.max_open_trades:
             raise Skip(f"already at {len(active)} open trades")
         if any(t["symbol"] == sig.symbol for t in active):
             raise Skip(f"already in a {sig.symbol} trade")
-        limit = self.cfg.account_size * self.cfg.daily_loss_limit_pct / 100
-        if self.today_pnl() <= -limit:
-            raise Skip(f"daily loss limit of {limit} USDT reached")
+        self._check_daily_loss()
 
         inst = self.b.instrument(sig.symbol)
         if self.b.position(sig.symbol, None).size > 0:
             raise Skip(f"the account already holds a {sig.symbol} position")
-        plan = make_plan(sig, inst, self.b.price(sig.symbol), self.cfg)
-        # Fail now, not after entry, if the targets can't be turned into prices.
-        target_prices(sig.targets, sig.targets_are_percent, sig.side, sig.leverage,
-                      plan.entries[0][0], inst.tick, self.cfg.tp_percent_means)
-        self.b.set_leverage(sig.symbol, plan.leverage)
+        price = self.b.price(sig.symbol)
+        check_price(sig, price, self.cfg)
+        # Fail now, not after entry, if the size or targets can't work.
+        for edge in (sig.entry_low, sig.entry_high):
+            make_plan(sig, inst, edge, self.cfg)
+            target_prices(sig.targets, sig.targets_are_percent, sig.side, sig.leverage,
+                          edge, inst.tick, self.cfg.tp_percent_means)
 
-        t = {"id": msg_id, "status": "open", "symbol": sig.symbol, "side": sig.side,
-             "signal_leverage": str(sig.leverage), "stop": str(plan.stop),
+        t = {"id": msg_id, "status": "open", "waiting": True, "symbol": sig.symbol,
+             "side": sig.side, "signal_leverage": str(sig.leverage), "stop": str(sig.stop),
+             "zone": [str(sig.entry_low), str(sig.entry_high)],
              "targets": [str(x) for x in sig.targets], "percent": sig.targets_are_percent,
              "opened": self.now(), "hit": 0, "rev": 0, "flat": 0, "mismatch": 0,
-             "tp_prices": [], "tps": [],
-             "entries": [self._order(f"sb{msg_id}-e{i}") for i in range(1, len(plan.entries) + 1)]}
-        # Saved before ordering: after a crash or timeout the next poll sorts it out.
+             "tp_prices": [], "tps": [], "entries": []}
+        if old:
+            self._finish(old, "replaced", "waiting signal replaced by a newer one")
+            self.store.save(old)
         self.store.save(t)
-        errors = []
-        for o, (price, qty) in zip(t["entries"], plan.entries):
-            try:
-                self.b.limit(sig.symbol, self._buy(t), qty, price, o["link"], stop=plan.stop)
-            except Rejected as e:
-                o["done"] = True
-                errors.append(str(e))
-            except Exception:
-                log.exception("No clear answer for %s; will check on the next poll", o["link"])
-        if all(o["done"] for o in t["entries"]):
-            t["status"] = "rejected"
+        if not in_zone(sig, price):
+            self.notify(f"⏳ {sig.side} {sig.symbol}: price {price} is outside the entry zone "
+                        f"{sig.entry_low}-{sig.entry_high}. Waiting up to "
+                        f"{self.cfg.entry_expiry_hours} hours.")
+            return
+        try:
+            self._try_enter(t)
+        finally:
+            self.store.save(t)
+
+    def _try_enter(self, t):
+        """Send one market order if the price is inside the entry zone right now."""
+        sym = t["symbol"]
+        if self.now() - t["opened"] > float(self.cfg.entry_expiry_hours) * 3600:
+            self._finish(t, "no entry", "⌛ price never reached the entry zone, signal dropped")
+            return
+        sig = Signal(sym, t["side"], D(t["signal_leverage"]), D(t["zone"][0]), D(t["zone"][1]),
+                     D(t["stop"]), tuple(D(x) for x in t["targets"]), t["percent"])
+        price = self.b.price(sym)
+        try:
+            check_price(sig, price, self.cfg)
+            if not in_zone(sig, price):
+                return
+            self._check_daily_loss()
+            if self.b.position(sym, None).size > 0:
+                raise Skip(f"the account already holds a {sym} position")
+            plan = make_plan(sig, self.b.instrument(sym), price, self.cfg)
+            self.b.set_leverage(sym, plan.leverage)
+        except (Skip, Rejected) as e:
+            self._finish(t, "no entry", f"⏭️ signal dropped: {e}")
+            return
+
+        o = self._order(f"sb{t['id']}-e1", qty=plan.qty)
+        t.update(waiting=False, entries=[o], stop=str(plan.stop), entered=self.now())
+        # Saved before ordering: after a crash or timeout the next poll sorts it out,
+        # and the order can never be sent twice.
         self.store.save(t)
-        if errors:
-            self.notify(f"⚠️ {sig.symbol}: Bybit refused an entry order: {'; '.join(errors)}")
-        if t["status"] == "open":
-            self.notify(f"📥 {sig.side} {sig.symbol}: entries at "
-                        f"{', '.join(f'{p} x {q}' for p, q in plan.entries)}, SL {plan.stop}, "
-                        f"{plan.leverage}x. Max risk about {plan.risk_usdt:.2f} USDT, "
-                        f"margin {plan.margin_usdt:.2f} USDT.")
+        try:
+            self.b.enter(sym, self._buy(t), plan.qty, o["link"], plan.stop)
+        except Rejected as e:
+            o["done"] = True
+            self._finish(t, "rejected", f"⚠️ Bybit refused the entry: {e}")
+            return
+        except Exception:
+            log.exception("No clear answer for %s; will check on the next poll", o["link"])
+        self.notify(f"📥 {t['side']} {sym}: market order for {plan.qty} at about {price}, "
+                    f"SL {plan.stop}, {plan.leverage}x. Max risk about {plan.risk_usdt:.2f} USDT, "
+                    f"margin {plan.margin_usdt:.2f} USDT.")
 
     # ---------- looking after open trades ----------
     def poll(self):
@@ -98,6 +134,9 @@ class Engine:
 
     def _manage(self, t):
         sym = t["symbol"]
+        if t.get("waiting"):
+            self._try_enter(t)
+            return
         for o in t["entries"] + t["tps"]:
             self._refresh(sym, o)
         pos = self.b.position(sym, self._buy(t))
@@ -179,7 +218,7 @@ class Engine:
             t["tps"].append(o)
             self.store.save(t)
             try:
-                self.b.limit(sym, self._sell(t), qty, prices[lv - 1], o["link"])
+                self.b.take_profit(sym, self._sell(t), qty, prices[lv - 1], o["link"])
             except Rejected as e:
                 o["done"] = True
                 log.warning("%s TP%s refused: %s", sym, lv, e)
@@ -221,6 +260,11 @@ class Engine:
     def _sell(t):
         return "Sell" if t["side"] == "LONG" else "Buy"
 
+    def _check_daily_loss(self):
+        limit = self.cfg.account_size * self.cfg.daily_loss_limit_pct / 100
+        if self.today_pnl() <= -limit:
+            raise Skip(f"daily loss limit of {limit} USDT reached")
+
     def today_pnl(self):
         today = datetime.fromtimestamp(self.now()).date()
         return sum((D(t["pnl"]) for t in self.store.all(active=False)
@@ -230,6 +274,10 @@ class Engine:
         """Cancel every order and close every position this bot opened."""
         for t in self.store.all(active=True):
             sym = t["symbol"]
+            if t.get("waiting"):
+                self._finish(t, "cancelled", "waiting signal cancelled by you")
+                self.store.save(t)
+                continue
             self._cancel(sym, t["entries"] + t["tps"])
             pos = self.b.position(sym, self._buy(t))
             if pos.size > 0:

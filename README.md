@@ -32,14 +32,14 @@ You need Python 3.10 or newer on a computer or server that stays on. Bybit block
 
 ## How it trades
 
-- **Entry:** half at each end of the entry zone, as limit orders that carry the stop loss. Unfilled entries are cancelled after 12 hours, or once a take profit fills.
+- **Entry:** one market order, sent only while the price is inside the entry zone. If the price is outside, the bot checks every 5 seconds for up to 12 hours, then drops the signal. A newer signal for the same coin replaces one that is still waiting.
 - **Size:** the stop loss costs at most 1% of `ACCOUNT_SIZE_USDT` before fees and slippage, and margin never exceeds 3%.
 - **Take profits:** "25%" at 20x is read as a 1.25% price move from your average entry. A quarter of the position closes at each target.
 - **Stop loss:** moves to entry after TP2 and to TP1 after TP3.
 - **Skips:** unreadable signals, old signals, a price already past the stop, a coin already held, five open trades, or a 5% daily loss.
 - **Not acted on:** edited signals, `DCA` instructions, and follow-ups such as "close now". You get a Saved Messages alert when the channel edits a signal or replies to one you traded.
 
-Stops and take profits sit on Bybit, so they keep working if the bot goes offline. Moving the stop and cancelling old entries need the bot running. Don't trade the same coins by hand on this demo account.
+Stops and take profits sit on Bybit, so they keep working if the bot goes offline. Waiting for an entry and moving the stop need the bot running. Don't trade the same coins by hand on this demo account.
 
 ## Keep private
 

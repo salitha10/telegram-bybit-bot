@@ -173,7 +173,8 @@ def main():
     elif a.cmd == "status":
         trades = Store("trades.db").all()
         for t in trades:
-            print(t["id"], t["symbol"], t["side"], t["status"],
+            print(t["id"], t["symbol"], t["side"],
+                  "waiting" if t.get("waiting") else t["status"],
                   f"TPs hit {t['hit']}", f"PnL {t.get('pnl', '-')}", sep="  ")
         done = [float(t["pnl"]) for t in trades if "pnl" in t]
         if done:
