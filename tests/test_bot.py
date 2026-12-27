@@ -5,7 +5,7 @@ import pytest
 from signalbot.broker import BybitDemo, Order, Position, Rejected
 from signalbot.config import Config
 from signalbot.engine import Engine, Store
-from signalbot.parser import SignalError, parse
+from signalbot.parser import SignalError, parse, parse_all
 from signalbot.risk import Instrument, Skip, check_price, make_plan, split_qty, target_prices
 
 REAL = """🏁 #FUTURES_SIGNAL
@@ -291,3 +291,39 @@ def test_trade_from_older_version_still_managed(tmp_path):
 def test_real_signal_from_user():
     s = parse(REAL.replace("-0.0043- 0.0041", "-0.0049- 0.0048").replace("0.0038", "0.0045"))
     assert (s.entry_low, s.entry_high) == (D("0.0048"), D("0.0049"))
+
+
+class Market:
+    """Several coins at once, each with its own Fake."""
+    def __init__(self, **prices):
+        self.c = {k: Fake(v) for k, v in prices.items()}
+
+    def __getattr__(self, name):
+        return lambda sym, *a, **k: getattr(self.c[sym], name)(sym, *a, **k)
+
+
+def coin(name): return REAL.replace("MOVEUSDT", name)
+
+
+def test_many_signals_tracked_and_slots_reused(tmp_path):
+    names = ["AUSDT", "BUSDT", "CUSDT", "DUSDT"]
+    m, msgs = Market(AUSDT="0.0042", BUSDT="0.0042", CUSDT="0.0042", DUSDT="0.0045"), []
+    e = Engine(m, Store(tmp_path / "t.db"), Config(max_open_trades=2), msgs.append)
+    for i, n in enumerate(names, 1):
+        e.open(i, parse(coin(n)))
+    polls(e)
+    assert [m.c[n].size > 0 for n in names] == [True, True, False, False]
+    assert sum("slots" in x for x in msgs) == 1         # warned once
+    m.c["AUSDT"].move("0.0037"); polls(e)               # A stops out, C takes its slot
+    assert m.c["CUSDT"].size > 0
+    m.c["DUSDT"].move("0.0042"); polls(e)
+    assert m.c["DUSDT"].size == 0
+    m.c["BUSDT"].move("0.0045"); polls(e, 6)            # B wins, D takes its slot
+    assert m.c["DUSDT"].size > 0 and m.c["BUSDT"].pnl > 0
+
+
+def test_several_signals_in_one_message():
+    got = parse_all(coin("AUSDT") + "\n\n" + coin("BUSDT").replace("LONG", "WAIT") + "\n" + coin("CUSDT"))
+    assert [getattr(x, "symbol", "bad") for x in got] == ["AUSDT", "bad", "CUSDT"]
+    assert parse_all(REAL) == [parse(REAL)] and parse_all("gm, best pair: BTC") == []
+    assert len(parse_all(REAL + "\nBest pair: this one")) == 1

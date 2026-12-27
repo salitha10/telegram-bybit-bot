@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 from . import config
 from .broker import BybitDemo, Rejected
 from .engine import Engine, Store
-from .parser import SignalError, parse
+from .parser import SignalError, parse_all
 from .risk import Skip
 
 log = logging.getLogger("signalbot")
@@ -58,14 +58,14 @@ async def history(limit):
             w.writerow(["id", "date", "reply_to", "kind", "detail", "text"])
             async for m in client.iter_messages(ch, limit=limit):
                 text = m.raw_text or ""
-                try:
-                    sig = parse(text)
-                    kind, detail = ("signal", str(sig)) if sig else ("other", "")
-                except SignalError as e:
-                    kind, detail = "unreadable", str(e)
-                    print(f"Unreadable signal {m.id}: {e}")
-                counts[kind] += 1
-                w.writerow([m.id, m.date, m.reply_to_msg_id or "", kind, detail, text])
+                for r in parse_all(text) or [None]:
+                    kind = ("other" if r is None else
+                            "unreadable" if isinstance(r, SignalError) else "signal")
+                    if kind == "unreadable":
+                        print(f"Unreadable signal {m.id}: {r}")
+                    counts[kind] += 1
+                    w.writerow([m.id, m.date, m.reply_to_msg_id or "", kind,
+                                "" if r is None else str(r), text])
     print(counts, "saved to history.csv")
 
 
@@ -100,31 +100,31 @@ async def run(cfg):
         async def on_message(event):
             m = event.message
             text = m.raw_text or ""
-            try:
-                sig = parse(text)
-                if sig is None:
-                    if m.reply_to_msg_id and await asyncio.to_thread(store.seen, m.reply_to_msg_id):
-                        notify(f"💬 Channel replied to a signal you traded. NOT acted on:\n{text[:500]}")
-                    return
-                age = (datetime.now(timezone.utc) - m.date).total_seconds()
-                if age > cfg.max_signal_age_sec:
-                    raise Skip(f"signal is {age:.0f}s old")
-                async with lock:
-                    await asyncio.to_thread(engine.open, m.id, sig)
-            except SignalError as e:
-                notify(f"❓ Skipped a signal I could not read: {e}")
-            except (Skip, Rejected) as e:
-                notify(f"⏭️ Skipped {sig.symbol}: {e}")
-            except Exception as e:
-                log.exception("Signal failed")
-                notify(f"⚠️ Error on a signal: {type(e).__name__}. See the log.")
+            found = parse_all(text)
+            if not found:
+                if m.reply_to_msg_id and await asyncio.to_thread(store.seen, m.reply_to_msg_id):
+                    notify(f"💬 Channel replied to a signal you traded. NOT acted on:\n{text[:500]}")
+                return
+            for i, sig in enumerate(found):
+                if isinstance(sig, SignalError):
+                    notify(f"❓ Skipped a signal I could not read: {sig}")
+                    continue
+                try:
+                    age = (datetime.now(timezone.utc) - m.date).total_seconds()
+                    if age > cfg.max_signal_age_sec:
+                        raise Skip(f"signal is {age:.0f}s old")
+                    async with lock:
+                        # Extra signals in one message get their own ID.
+                        await asyncio.to_thread(engine.open, m.id + i * 10**10, sig)
+                except (Skip, Rejected) as e:
+                    notify(f"⏭️ Skipped {sig.symbol}: {e}")
+                except Exception as e:
+                    log.exception("Signal failed")
+                    notify(f"⚠️ Error on {sig.symbol}: {type(e).__name__}. See the log.")
 
         @client.on(events.MessageEdited(chats=ch))
         async def on_edit(event):
-            try:
-                changed = parse(event.message.raw_text or "") is not None
-            except SignalError:
-                changed = True
+            changed = bool(parse_all(event.message.raw_text or ""))
             if changed and event.message.edit_date and not event.message.edit_hide:
                 notify(f"✏️ Signal {event.message.id} was edited in the channel. NOT acted on.")
 
@@ -176,6 +176,10 @@ def main():
             print(t["id"], t["symbol"], t["side"],
                   "waiting" if t.get("waiting") else t["status"],
                   f"TPs hit {t['hit']}", f"PnL {t.get('pnl', '-')}", sep="  ")
+        live = [t for t in trades if t["status"] == "open"]
+        waiting = sum(bool(t.get("waiting")) for t in live)
+        print(f"{len(live) - waiting} of {cfg.max_open_trades} trade slots in use, "
+              f"{waiting} waiting for entry")
         done = [float(t["pnl"]) for t in trades if "pnl" in t]
         if done:
             print(f"{len(done)} closed, {sum(x > 0 for x in done)} winners, "

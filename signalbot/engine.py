@@ -46,8 +46,6 @@ class Engine:
         old = next((t for t in active if t["symbol"] == sig.symbol and t.get("waiting")), None)
         if old:
             active.remove(old)
-        if len(active) >= self.cfg.max_open_trades:
-            raise Skip(f"already at {len(active)} open trades")
         if any(t["symbol"] == sig.symbol for t in active):
             raise Skip(f"already in a {sig.symbol} trade")
         self._check_daily_loss()
@@ -97,6 +95,15 @@ class Engine:
             if not in_zone(sig, price):
                 return
             self._check_daily_loss()
+            # Only entered trades use a slot. With none free, keep waiting.
+            entered = sum(not x.get("waiting") for x in self.store.all(active=True))
+            if entered >= self.cfg.max_open_trades:
+                if not t.get("queued"):
+                    t["queued"] = True
+                    self.notify(f"⏳ {t['side']} {sym}: in the entry zone, but all "
+                                f"{entered} trade slots are in use. It enters if one frees up "
+                                f"while the price is still in the zone.")
+                return
             if self.b.position(sym, None).size > 0:
                 raise Skip(f"the account already holds a {sym} position")
             plan = make_plan(sig, self.b.instrument(sym), price, self.cfg)

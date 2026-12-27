@@ -81,6 +81,21 @@ def parse(text):
     return s
 
 
+def parse_all(text):
+    """Every signal in a message, as a list of Signal or SignalError."""
+    parts = re.split(r"(?i)(?=\bpair\b[\s*_`]*[:\-])", text or "")
+    parts = parts[1:] if len(parts) > 2 else [text]
+    out = []
+    for part in parts:
+        try:
+            s = parse(part)
+        except SignalError as e:
+            s = e
+        if s is not None:
+            out.append(s)
+    return out
+
+
 def _validate(s):
     if min(s.leverage, s.entry_low, s.stop, *s.targets) <= 0:
         raise SignalError("a value is zero")
