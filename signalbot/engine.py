@@ -38,17 +38,20 @@ class Engine:
         self.b, self.store, self.cfg, self.notify, self.now = broker, store, cfg, notify, now
 
     # ---------- opening ----------
-    def open(self, msg_id, sig):
+    def open(self, msg_id, sig, source=None):
+        """source is the channel name for AI-read signals, None for the template channel."""
         if self.store.seen(msg_id):
             return
         active = self.store.all(active=True)
         # A newer signal replaces one for the same coin that has not entered yet.
-        old = next((t for t in active if t["symbol"] == sig.symbol and t.get("waiting")), None)
+        # AI-read signals never push out one from the template channel.
+        old = next((t for t in active if t["symbol"] == sig.symbol and t.get("waiting")
+                    and (t.get("source") or not source)), None)
         if old:
             active.remove(old)
         if any(t["symbol"] == sig.symbol for t in active):
             raise Skip(f"already in a {sig.symbol} trade")
-        self._check_daily_loss()
+        self._check_daily_loss(source)
 
         inst = self.b.instrument(sig.symbol)
         if self.b.position(sig.symbol, None).size > 0:
@@ -67,6 +70,8 @@ class Engine:
              "targets": [str(x) for x in sig.targets], "percent": sig.targets_are_percent,
              "opened": self.now(), "hit": 0, "rev": 0, "flat": 0, "mismatch": 0,
              "tp_prices": [], "tps": [], "entries": []}
+        if source:
+            t["source"] = source
         if old:
             self._finish(old, "replaced", "waiting signal replaced by a newer one")
             self.store.save(old)
@@ -94,10 +99,14 @@ class Engine:
             check_price(sig, price, self.cfg)
             if not in_zone(sig, price):
                 return
-            self._check_daily_loss()
+            self._check_daily_loss(t.get("source"))
             # Only entered trades use a slot. With none free, keep waiting.
-            entered = sum(not x.get("waiting") for x in self.store.all(active=True))
-            if entered >= self.cfg.max_open_trades:
+            # AI-read trades have their own slots.
+            is_ai = bool(t.get("source"))
+            slots = self.cfg.ai_max_open_trades if is_ai else self.cfg.max_open_trades
+            entered = sum(not x.get("waiting") and bool(x.get("source")) == is_ai
+                          for x in self.store.all(active=True))
+            if entered >= slots:
                 if not t.get("queued"):
                     t["queued"] = True
                     self.notify(f"⏳ {t['side']} {sym}: in the entry zone, but all "
@@ -267,15 +276,16 @@ class Engine:
     def _sell(t):
         return "Sell" if t["side"] == "LONG" else "Buy"
 
-    def _check_daily_loss(self):
+    def _check_daily_loss(self, source=None):
         limit = self.cfg.account_size * self.cfg.daily_loss_limit_pct / 100
-        if self.today_pnl() <= -limit:
+        if self.today_pnl(bool(source)) <= -limit:
             raise Skip(f"daily loss limit of {limit} USDT reached")
 
-    def today_pnl(self):
+    def today_pnl(self, ai=False):
         today = datetime.fromtimestamp(self.now()).date()
         return sum((D(t["pnl"]) for t in self.store.all(active=False)
-                    if "pnl" in t and datetime.fromtimestamp(t["closed"]).date() == today), D(0))
+                    if "pnl" in t and bool(t.get("source")) == ai
+                    and datetime.fromtimestamp(t["closed"]).date() == today), D(0))
 
     def flatten(self):
         """Cancel every order and close every position this bot opened."""

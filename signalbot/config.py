@@ -19,6 +19,13 @@ class Config:
     entry_expiry_hours: D = D(12)
     poll_seconds: int = 5
     notify: bool = True
+    # AI channels (optional, separate limits)
+    ai_channels: tuple = ()
+    ai_model: str = "claude-haiku-5-5"
+    ai_trade: bool = True
+    ai_max_open_trades: int = 3
+    ai_default_leverage: D = D(10)
+    ai_entry_room_pct: D = D("0.3")
 
     def __post_init__(self):
         if self.tp_percent_means not in ("roi", "move"):
@@ -28,8 +35,8 @@ class Config:
         if not 0 < self.risk_pct <= 5:
             raise ValueError("RISK_PCT must be above 0 and at most 5")
         if min(self.account_size, self.max_margin_pct, self.max_leverage,
-               self.poll_seconds) <= 0:
-            raise ValueError("Sizing values and POLL_SECONDS must be above 0")
+               self.poll_seconds, self.ai_default_leverage) <= 0:
+            raise ValueError("Sizing values, AI_DEFAULT_LEVERAGE and POLL_SECONDS must be above 0")
 
 
 def load():
@@ -49,4 +56,10 @@ def load():
         entry_expiry_hours=D(e("ENTRY_EXPIRY_HOURS", "12")),
         poll_seconds=int(e("POLL_SECONDS", "5")),
         notify=e("NOTIFY", "true").lower() == "true",
+        ai_channels=tuple(x.strip() for x in e("AI_CHANNELS", "").split(",") if x.strip()),
+        ai_model=e("AI_MODEL", "claude-haiku-5-5"),
+        ai_trade=e("AI_TRADE", "true").lower() == "true",
+        ai_max_open_trades=int(e("AI_MAX_OPEN_TRADES", "3")),
+        ai_default_leverage=D(e("AI_DEFAULT_LEVERAGE", "10")),
+        ai_entry_room_pct=D(e("AI_ENTRY_ROOM_PCT", "0.3")),
     )

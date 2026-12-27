@@ -42,6 +42,19 @@ You need Python 3.10 or newer on a computer or server that stays on. Bybit block
 
 Stops and take profits sit on Bybit, so they keep working if the bot goes offline. Waiting for an entry and moving the stop need the bot running. Don't trade the same coins by hand on this demo account.
 
+## AI channels (optional)
+
+Reads signals in any wording or language with Claude. The template channel is not affected.
+
+1. Create an API key at https://platform.claude.com and add credit. This is billed per use, separately from a Claude subscription.
+2. In `.env`, set `ANTHROPIC_API_KEY`, and list the channels in `AI_CHANNELS`, separated by commas.
+3. Run `python -m signalbot ai-history --limit 50` to test it on old messages without trading, and check `ai_history.csv`.
+4. Run the bot as usual. Set `AI_TRADE=false` for alerts only.
+
+The AI only proposes a trade. The bot refuses it unless the coin and every number are written in the message, there is a stop loss and a take profit, and the prices make sense together. AI trades have their own slots and daily loss limit, and `status` shows their results separately. A coin can still have only one trade across all channels.
+
+New text messages from these channels are sent to Anthropic's API. Signals posted as pictures are not read, and edits are ignored.
+
 ## Keep private
 
 `.env` holds your keys. `telegram.session` gives full access to your Telegram account. Never share or upload either one.

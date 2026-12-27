@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 from dotenv import load_dotenv
 
-from . import config
+from . import ai_channels as ai, config
 from .broker import BybitDemo, Rejected
 from .engine import Engine, Store
 from .parser import SignalError, parse_all
@@ -29,10 +29,29 @@ def telegram():
     return TelegramClient("telegram", int(need("TG_API_ID")), need("TG_API_HASH"))
 
 
-async def find_channel(client):
-    want = need("TG_CHANNEL")
+async def find_channel(client, want=None):
+    want = want or need("TG_CHANNEL")
     await client.get_dialogs()      # lets Telethon resolve numeric IDs
     return await client.get_entity(int(want) if want.lstrip("-").isdigit() else want)
+
+
+async def ai_chats(client, cfg, template=None):
+    """The AI channels, leaving out the template channel so nothing trades twice."""
+    found = {name: await find_channel(client, name) for name in cfg.ai_channels}
+    return {n: c for n, c in found.items() if template is None or c.id != template.id}
+
+
+async def ai_history(cfg, limit):
+    if not cfg.ai_channels:
+        sys.exit("AI_CHANNELS is empty in .env")
+    b = broker()
+
+    def price(symbol):
+        b.instrument(symbol)
+        return b.price(symbol)
+    client = telegram()
+    async with client:
+        await ai.history(client, await ai_chats(client, cfg), cfg, price, limit)
 
 
 def broker():
@@ -128,6 +147,13 @@ async def run(cfg):
             if changed and event.message.edit_date and not event.message.edit_hide:
                 notify(f"✏️ Signal {event.message.id} was edited in the channel. NOT acted on.")
 
+        if cfg.ai_channels:
+            chats = await ai_chats(client, cfg, ch)
+            if chats:
+                ai.register(client, events, chats, engine, cfg, lock, notify)
+                log.info("AI reading is on for: %s", ", ".join(
+                    getattr(c, "title", n) for n, c in chats.items()))
+
         log.info("DEMO account, %s USDT. Listening to %s", balance, getattr(ch, "title", ch))
 
         async def watch():
@@ -158,6 +184,8 @@ def main():
         sub.add_parser(name, help=text)
     h = sub.add_parser("history", help="test the parser on old messages, no trading")
     h.add_argument("--limit", type=int, default=500)
+    h = sub.add_parser("ai-history", help="test the AI on old messages, no trading")
+    h.add_argument("--limit", type=int, default=50, help="messages per channel")
     a = p.parse_args()
     load_dotenv()
     cfg = config.load()
@@ -166,6 +194,8 @@ def main():
         asyncio.run(channels())
     elif a.cmd == "history":
         asyncio.run(history(a.limit))
+    elif a.cmd == "ai-history":
+        asyncio.run(ai_history(cfg, a.limit))
     elif a.cmd == "check":
         print(f"Connected to Bybit DEMO. Balance: {broker().prepare()} USDT")
     elif a.cmd == "run":
@@ -175,14 +205,18 @@ def main():
         for t in trades:
             print(t["id"], t["symbol"], t["side"],
                   "waiting" if t.get("waiting") else t["status"],
-                  f"TPs hit {t['hit']}", f"PnL {t.get('pnl', '-')}", sep="  ")
-        live = [t for t in trades if t["status"] == "open"]
-        waiting = sum(bool(t.get("waiting")) for t in live)
-        print(f"{len(live) - waiting} of {cfg.max_open_trades} trade slots in use, "
-              f"{waiting} waiting for entry")
-        done = [float(t["pnl"]) for t in trades if "pnl" in t]
-        if done:
-            print(f"{len(done)} closed, {sum(x > 0 for x in done)} winners, "
+                  f"TPs hit {t['hit']}", f"PnL {t.get('pnl', '-')}",
+                  *([f"AI: {t['source']}"] if t.get("source") else []), sep="  ")
+        for ai_side, label, slots in ((False, "Template channel", cfg.max_open_trades),
+                                      (True, "AI channels", cfg.ai_max_open_trades)):
+            group = [t for t in trades if bool(t.get("source")) == ai_side]
+            if ai_side and not group and not cfg.ai_channels:
+                continue
+            live = [t for t in group if t["status"] == "open"]
+            waiting = sum(bool(t.get("waiting")) for t in live)
+            done = [float(t["pnl"]) for t in group if "pnl" in t]
+            print(f"{label}: {len(live) - waiting} of {slots} trade slots in use, {waiting} "
+                  f"waiting for entry. {len(done)} closed, {sum(x > 0 for x in done)} winners, "
                   f"total {sum(done):+.2f} USDT")
     elif a.cmd == "flatten":
         Engine(broker(), Store("trades.db"), cfg, print).flatten()
